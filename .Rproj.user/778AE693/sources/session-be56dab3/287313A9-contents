@@ -1,0 +1,243 @@
+---
+title: "Script"
+author: "Abigail Hernandez"
+date: "2026-12-14"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(rvest)
+library(janitor)
+library(stringr)
+library(tidycensus)
+```
+ Census api key and access
+
+```{r}
+readRenviron("~/.Renviron")
+```
+ web Scraped 2026 U.S. House elections tables from Wikipedia
+
+```{r}
+url <- "https://en.wikipedia.org/wiki/2026_United_States_House_of_Representatives_elections"
+page <- read_html(url)
+
+tables <- html_elements(page, "table") %>%
+  html_table()
+```
+ Tables 21 to 70 (the 50 states)
+```{r}
+state_tables <- list()
+
+for (i in 21:70) {
+  tbl <- tables[[i]] %>%
+    clean_names() %>%
+    slice(-1)
+  
+  names(tbl) <- c("district", "pvi", "incumbent", "incumbent_party", "first_elected", "results", "candidates")
+  state_tables[[i - 20]] <- tbl
+}
+
+raw_house <- bind_rows(state_tables)
+```
+ Clean data of all 435 unique congressional districts
+```{r}
+house_clean <- raw_house %>%
+  mutate(
+    district = str_remove_all(district, "\\[.*?\\]"),
+    pvi = str_remove_all(pvi, "\\[.*?\\]"),
+    incumbent = str_remove_all(incumbent, "\\[.*?\\]"),
+    results = str_remove_all(results, "\\[.*?\\]")
+  ) %>%
+  arrange(district, incumbent == "Vacant") %>%
+  distinct(district, .keep_all = TRUE) %>%
+  mutate(
+    district_num = if_else(str_detect(district, "at-large"), "0", str_extract(district, "\\d+")),
+    state = str_trim(str_remove(district, "\\s+(\\d+|at-large)$")),
+    seat_flipped = if_else(str_detect(results, "gain"), 1, 0),
+    open_seat = if_else(
+      str_detect(results, "retired|resigned|died|lost renomination|New member elected") | incumbent == "Vacant",
+      "Open Seat",
+      "Incumbent Running"),
+    incumbent_party_clean = if_else(
+      incumbent_party %in% c("Democratic", "Republican"),
+      incumbent_party,
+      "Other/New"),
+    pvi_points = as.numeric(str_extract(pvi, "\\d+")),
+    pvi_num = case_when(
+      pvi == "EVEN" ~ 0,
+      str_starts(pvi, "R") ~ pvi_points,
+      str_starts(pvi, "D") ~ -pvi_points,
+      TRUE ~ 0),
+    region = case_when(
+      state %in% c("Connecticut", "Maine", "Massachusetts", "New Hampshire", "Rhode Island", "Vermont", "New Jersey", "New York", "Pennsylvania") ~ "Northeast",
+      state %in% c("Illinois", "Indiana", "Michigan", "Ohio", "Wisconsin", "Iowa", "Kansas", "Minnesota", "Missouri", "Nebraska", "North Dakota", "South Dakota") ~ "Midwest",
+      state %in% c("Delaware", "Florida", "Georgia", "Maryland", "North Carolina", "South Carolina", "Virginia", "West Virginia", "Alabama", "Kentucky", "Mississippi", "Tennessee", "Arkansas", "Louisiana", "Oklahoma", "Texas") ~ "South",
+      TRUE ~ "West")) %>%
+  select(state, district_num, district, seat_flipped, open_seat, incumbent_party_clean, pvi_num, region)
+```
+ 435 congressional seats
+```{r}
+nrow(house_clean)
+house_clean %>% count(seat_flipped)
+```
+
+ Congressional District Demographics from the Census API
+```{r}
+readRenviron("~/.Renviron")
+
+cd_acs <- get_acs(
+  geography = "congressional district",
+  variables = c(
+    med_income = "B19013_001",
+    total_pop = "B01003_001"
+  ),
+  year = 2024,
+  output = "wide"
+)
+
+cd_acs_clean <- cd_acs %>%
+  separate(NAME, into = c("district_part", "state"), sep = ", ") %>%
+  mutate(
+    district_num = if_else(
+      str_detect(district_part, "at Large"),
+      "0",
+      str_extract(district_part, "\\d+")
+    )
+  ) %>%
+  select(state, district_num, med_incomeE, total_popE)
+```
+
+ Create folders if they don't exist yet
+```{r}
+dir.create("data", showWarnings = FALSE)
+dir.create("scripts", showWarnings = FALSE)
+dir.create("reports", showWarnings = FALSE)
+```
+ ----------Joined dataset-------------
+
+ Left join election data with Census ACS data
+```{r}
+combined_df <- house_clean %>%
+  left_join(cd_acs_clean, by = c("state", "district_num"))
+```
+
+saved to data to folder
+
+# joined dataset to data/
+
+```{r}
+colSums(is.na(combined_df))
+write_csv(combined_df, "data/house_2026_clean.csv")
+
+
+library(rpart)
+library(rpart.plot)
+```
+# Plot 1: Flip rate by Open Seat vs. Incumbent Running
+```{r}
+combined_df %>%
+  group_by(open_seat) %>%
+  summarize(
+    total_seats = n(),
+    flips = sum(seat_flipped),
+    flip_rate = mean(seat_flipped)
+  ) %>%
+  ggplot(aes(x = open_seat, y = flip_rate, fill = open_seat)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "2026 U.S. House Seat Flip Rate by Incumbency Status",
+    x = NULL,
+    y = "Share of Seats Flipped"
+  ) +
+  theme_minimal()
+```
+
+Plot 2: District Partisan Lean (PVI) by Election Outcome
+```{r}
+combined_df %>%
+  mutate(outcome = if_else(seat_flipped == 1, "Flipped (1)", "Held (0)")) %>%
+  ggplot(aes(x = outcome, y = pvi_num, fill = outcome)) +
+  geom_boxplot(show.legend = FALSE) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "District Partisan Lean (PVI) by 2026 House Outcome",
+    subtitle = "Positive = Republican lean | Negative = Democratic lean",
+    x = NULL,
+    y = "Cook PVI Score"
+  ) +
+  theme_minimal()
+```
+ Convert categorical predictors and binary target to factors
+```{r}
+model_df <- combined_df %>%
+  mutate(
+    seat_flipped = factor(seat_flipped, levels = c(0, 1)),
+    open_seat = as.factor(open_seat),
+    incumbent_party_clean = as.factor(incumbent_party_clean),
+    region = as.factor(region)
+  )
+```
+80/20 Train-Test Split
+
+```{r}
+set.seed(123)
+train_idx <- sample(1:nrow(model_df), size = 0.8 * nrow(model_df))
+train_df <- model_df[train_idx, ]
+test_df  <- model_df[-train_idx, ]
+```
+Model 1: Political & Geographic Predictors Only
+```{r}
+model1 <- rpart(
+  seat_flipped ~ pvi_num + open_seat + incumbent_party_clean + region,
+  data = train_df,
+  method = "class",
+  control = rpart.control(cp = 0.01, maxdepth = 4)
+)
+```
+Model 2: Political/Geographic + Census Socioeconomic Predictors
+```{r}
+model2 <- rpart(
+  seat_flipped ~ pvi_num + open_seat + incumbent_party_clean + region + med_incomeE + total_popE,
+  data = train_df,
+  method = "class",
+  control = rpart.control(cp = 0.01, maxdepth = 4)
+)
+```
+Plot both decision trees
+```{r}
+rpart.plot(model1, main = "Model 1: Political & Geographic Predictors")
+rpart.plot(model2, main = "Model 2: Political + Census Demographics")
+```
+##Performance Metrics
+Evaluate Model 1 on Training and Test Sets
+```{r}
+train_pred1 <- predict(model1, newdata = train_df, type = "class")
+test_pred1  <- predict(model1, newdata = test_df, type = "class")
+cm1 <- table(Actual = test_df$seat_flipped, Predicted = test_pred1)
+cm1
+
+cat("Model 1 Train Accuracy:", round(mean(train_pred1 == train_df$seat_flipped), 3), "\n")
+cat("Model 1 Test Accuracy: ", round(mean(test_pred1 == test_df$seat_flipped), 3), "\n")
+cat("Model 1 Sensitivity:   ", round(cm1["1", "1"] / sum(cm1["1", ]), 3), "\n")
+cat("Model 1 Specificity:   ", round(cm1["0", "0"] / sum(cm1["0", ]), 3), "\n\n")
+
+```
+Evaluate Model 2 on Training and Test Sets
+```{r}
+train_pred2 <- predict(model2, newdata = train_df, type = "class")
+
+test_pred2  <- predict(model2, newdata = test_df, type = "class")
+
+cm2 <- table(Actual = test_df$seat_flipped, Predicted = test_pred2)
+cm2
+
+cat("Model 2 Train Accuracy:", round(mean(train_pred2 == train_df$seat_flipped), 3), "\n")
+
+cat("Model 2 Test Accuracy: ", round(mean(test_pred2 == test_df$seat_flipped), 3), "\n")
+
+cat("Model 2 Sensitivity:   ", round(cm2["1", "1"] / sum(cm2["1", ]), 3), "\n")
+
+cat("Model 2 Specificity:   ", round(cm2["0", "0"] / sum(cm2["0", ]), 3), "\n")
